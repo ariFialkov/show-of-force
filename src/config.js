@@ -345,10 +345,9 @@ export const OBJECTIVE_ARCS = {
 };
 
 // Decision options describe HOW to take on the next objective, and each
-// carries a RISK class. Risk scales that step's true survival odds by the
-// factor below, with the step's payout gain scaled inversely — so every
-// option has identical EV and the RTP is untouched by the choice.
-export const RISK_FACTORS = { safe: 1.08, std: 1.0, risky: 0.78 };
+// carries a RISK class. It is flavour and staging only: the engine's ladder
+// has one payout per rung, so the approach a player picks changes how the
+// leg is fought, never what it pays or how likely it is to end badly.
 
 export const APPROACH = {
   sweep: [
@@ -411,12 +410,11 @@ export const RANKS = ['SGT', 'SSG', 'SFC', 'CPL', 'SPC', 'WO1', 'MSG'];
 export const OP_ADJ = ['Silent', 'Iron', 'Broken', 'Crimson', 'Hollow', 'Burning', 'Black', 'Savage', 'Frozen', 'Phantom'];
 export const OP_NOUN = ['Talon', 'Anvil', 'Serpent', 'Lantern', 'Spear', 'Harvest', 'Vigil', 'Cobra', 'Rampart', 'Ember'];
 
+// No RTP, balance or bet range here: the platform session publishes the
+// stakes it allows and the balance behind them, and the math engine owns
+// the return. A client-side copy of any of those would only ever be a lie
+// waiting to disagree with the server.
 export const GAME = {
-  rtp: 1.0,
   lobbyRotateMs: 15000,
-  squadSize: 4, // player + 3 comrades
-  startBalance: 1000,
-  minBet: 1,
-  maxBet: 500,
-  betChips: [1, 5, 10, 25, 50, 100]
+  squadSize: 4 // player + 3 comrades
 };

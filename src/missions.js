@@ -7,14 +7,18 @@ import { makeRng, randomSeed } from './rng.js';
 
 let lobbyCounter = 4200 + Math.floor(Math.random() * 900);
 
-export function generateMission(seed = randomSeed()) {
+export function generateMission(seed = randomSeed(), stepCount = null) {
   const rng = makeRng(seed);
   const location = rng.pick(Object.values(LOCATIONS));
   const team = TEAMS[DOMAIN_TEAM[location.domain]];
   const type = rng.pick(Object.values(MISSION_TYPES));
   const subtype = rng.pick(type.subtypes);
   const opName = `Operation ${rng.pick(OP_ADJ)} ${rng.pick(OP_NOUN)}`;
-  const steps = rng.int(type.steps[0], type.steps[1]);
+  // One checkpoint per rung of the engine's ladder: the mission is as long
+  // as the ladder is tall, so the full climb is always walkable and the top
+  // multiplier is always reachable. The caller passes the session's ladder
+  // length; the mission type's own range is only a fallback.
+  const steps = stepCount ?? rng.int(type.steps[0], type.steps[1]);
   const objectives = buildObjectives(rng, type.id, steps);
   const decisions = buildDecisions(rng, objectives);
   const roster = buildRoster(rng, team);

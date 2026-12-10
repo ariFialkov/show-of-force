@@ -13,9 +13,13 @@
     "bake:props": "node scripts/bake-props.mjs"
   },
   "dependencies": {
+    "@rollerz/framework": "^0.2.1",
     "three": "^0.166.0"
   },
   "devDependencies": {
+    "@rollerz/ragency": "^0.1.0",
+    "@rollerz/sdk": "^0.2.1",
+    "@rollerz/types": "^0.2.1",
     "meshoptimizer": "^1.2.0",
     "playwright-core": "^1.62.1",
     "vite": "^5.4.0"

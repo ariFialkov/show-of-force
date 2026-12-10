@@ -11,6 +11,13 @@
   <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <title>Show of Force</title>
+
+  <!-- Rollerz platform: the math engine and the payout verifier. Both are
+       globals (window.RollerzSDK, window.ragency) and must load before the
+       game module boots. Swap both hosts for the production ones at
+       release — see the SDK's environments reference. -->
+  <script src="https://test.rollerz.dev/sdk/sdk.global.js"></script>
+  <script src="https://test.rollerz.dev/ragency/ragency.global.js"></script>
 </head>
 <body>
   <canvas id="gl"></canvas>
@@ -98,15 +105,15 @@
       </div>
 
       <div id="lobby-betbox">
-        <label>BET AMOUNT</label>
+        <label>RISK &amp; STAKE</label>
         <div id="bet-row">
-          <button class="bet-adj" id="bet-minus">−</button>
-          <div id="bet-amt">$10.00</div>
-          <button class="bet-adj" id="bet-plus">+</button>
+          <div id="bet-amt">—</div>
         </div>
+        <!-- the difficulty row is inserted here from the session's own
+             choices; the chips below are the stakes it allows -->
         <div id="bet-chips"></div>
         <button class="cta" id="btn-deploy">DEPLOY</button>
-        <div id="lobby-hint">Survive checkpoints to raise the pot. Cash out at any decision — or push to extraction for the max multiplier.</div>
+        <div id="lobby-hint">Pick your risk and stake. Survive checkpoints to climb the ladder — cash out at any decision, or push to extraction for the top rung.</div>
       </div>
     </div>
   </div>

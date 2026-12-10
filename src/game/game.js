@@ -9,8 +9,6 @@
 
 import * as THREE from 'three';
 import { generateMap } from './mapgen.js';
-import { optionStats } from '../rtp.js';
-import { RISK_FACTORS } from '../config.js';
 import { buildWorld } from './world.js';
 import { Effects, sound } from './effects.js';
 import { EnemyBot, Comrade } from './bots.js';
@@ -197,32 +195,45 @@ export class Game {
   }
 
   // ------------------------------------------------------------- round
+  //
+  // The round's money is the math engine's, not this file's. `ladder` is the
+  // server's list of rungs with the payout each one collects for, and each
+  // mission leg is one rung: the leg the player is walking is survivable
+  // exactly when the server's step for it came back SAFE. Nothing here
+  // draws an outcome or computes a payout — it stages the mission around
+  // the result that already exists.
 
-  startRound({ bet, plan, rng }) {
-    this.rng = rng; // fresh-entropy chance() for per-step outcome draws
+  startRound({ roundId, stake, choice, ladder, currentPayout = 0 }) {
     this.round = {
-      bet,
-      plan,                    // { mults, survival, gains, steps }
+      roundId,
+      stake,                   // minor units, as played
+      choice,                  // 'easy' | 'medium' | 'hard'
+      ladder: ladder.map((s) => ({ ...s })),
       step: 1,
-      // rung bookkeeping: curRung = multiplier secured at the last
-      // checkpoint; rungTarget = what the current step is playing for.
-      // Route-option risk modifies each step's (p, gain) EV-neutrally.
-      curRung: 0,
-      rungTarget: plan.mults[0],
-      pendingBust: !rng.chance(plan.survival[0]),
+      securedPayout: currentPayout, // what collecting now pays (server)
+      lethal: false,           // set from this leg's server outcome
+      roundEnded: false,
       pot: 0,
       kills: 0,
       segKills: 0,
       segEnemyTotal: 0,
       segTime: 0,
       lethalHits: 0,
+      stepPoolLeft: 0,
+      stepAwarded: 0,
       over: false
     };
     this.deathReported = false;
+    this.collecting = false;
+    this.stepPending = false;
     this.player.health = 100;
     this.player.ammo = MAG_SIZE;
     this.player.reload = 0;
     this.player.fragTimer = 0;
+
+    // the first rung is climbed while the insertion cinematic plays, so the
+    // server's answer is already in hand when the player takes control
+    this.pendingStep = this.requestStep();
 
     const start = this.map.path[0];
     const next = this.map.path[1] ?? start;
@@ -622,10 +633,77 @@ export class Game {
     this.prelude = null;
     this.mode = 'play';
     this.round.segTime = 0;
-    this.beginSegment(1, true);
+    this.awaitSegment(1, true);
     this.controls.enable();
     this.cb.onPreludeFade?.(false);
     this.cb.onDismount?.();
+  }
+
+  // --------------------------------------------------- engine round bridge
+  //
+  // Climbing a rung and collecting are platform calls, which are async and
+  // can fail. They are asked for through callbacks so this file never
+  // imports the SDK; the answer is applied here and nowhere else.
+
+  requestStep() {
+    if (!this.cb.onNeedStep) return Promise.reject(new Error('no step provider'));
+    return Promise.resolve(this.cb.onNeedStep());
+  }
+
+  // Take the server's word for the leg about to be walked: SAFE means the
+  // player reaches the next checkpoint, CRASH means this leg kills them.
+  applyStepSnapshot(snap) {
+    const r = this.round;
+    if (!r || !snap) return;
+    r.ladder = snap.steps.map((s) => ({ ...s }));
+    r.roundEnded = snap.roundEnded;
+    r.lethal = snap.lastOutcome === 'CRASH';
+    // a SAFE step banks its rung; a crash leaves nothing to collect
+    r.securedPayout = snap.currentPayout;
+  }
+
+  // Hold the mission at the gate until the rung resolves, then start the
+  // leg. A failure stops the round rather than guessing an outcome.
+  awaitSegment(step, first = false) {
+    // only the opening leg may use the rung climbed during the cinematic;
+    // every later leg asks for its own, so a stale promise can never be
+    // replayed into the wrong segment
+    const p = first && this.pendingStep ? this.pendingStep : this.requestStep();
+    this.pendingStep = null;
+    this.stepPending = true;
+    this.cb.onStepWait?.(true);
+    p.then((snap) => {
+      this.stepPending = false;
+      this.cb.onStepWait?.(false);
+      if (!this.round || this.round.over) return;
+      this.applyStepSnapshot(snap);
+      this.beginSegment(step, first);
+    }).catch((err) => {
+      this.stepPending = false;
+      this.cb.onStepWait?.(false);
+      this.cb.onPlatformError?.(err, 'step');
+    });
+  }
+
+  // Close the round on the server and report what it actually paid. Every
+  // ending goes through here — cash-out, crash and the top of the ladder —
+  // because the platform refuses the next play while a round is open.
+  settleRound(result, { step, kills }) {
+    const r = this.round;
+    if (!r || this.collecting) return;
+    this.collecting = true;
+    r.over = true;
+    // the amount on screen when the round ended — the banner's figure for
+    // a cash-out, zero after a crash
+    Promise.resolve(this.cb.onCollect?.(Math.round(r.securedPayout ?? 0)))
+      .then((res) => {
+        const payout = res?.winAmount ?? 0;
+        this.cb.onRoundEnd?.({ result, payout, step, kills });
+      })
+      .catch((err) => {
+        this.cb.onPlatformError?.(err, 'collect');
+      })
+      .finally(() => { this.collecting = false; });
   }
 
   // column slot for comrade i, in world space at the spawn formation
@@ -1069,7 +1147,9 @@ export class Game {
     r.step = step;
     r.segTime = 0;
     r.segKills = 0;
-    r.lethal = r.pendingBust;
+    // `lethal` was set from this rung's server outcome in applyStepSnapshot:
+    // a CRASH leg is the one the player does not walk away from, and the
+    // pressure logic below hunts them until that is true.
     // fresh column order each leg — soldiers trade places on the move
     if (!first) {
       this.playerSlot = Math.floor(Math.random() * 3);
@@ -1085,9 +1165,15 @@ export class Game {
     const segEnemies = this.enemies.filter((e) => e.seg === step && e.alive);
     r.segEnemyTotal = segEnemies.length;
     for (const e of segEnemies) e.engageDelay = 0.7 + Math.random() * 1.2;
-    // cash bounty pool: this step's deterministic gain, paid out in green
-    // popups over kills and the objective so the pot visibly adds up to it
-    r.stepPoolLeft = Math.max(0, r.bet * (r.rungTarget - r.curRung));
+    // Cash bounty pool for this leg: the gap between what the rung below
+    // collects for and what this one does, straight off the server's
+    // ladder. The popups over kills and objectives spend exactly this, so
+    // the total the player watches build IS the engine's payout for the
+    // step. On a crash leg the rung still has a published payout, so the
+    // pot climbs the same way — and the crash takes all of it.
+    const rung = r.ladder[step - 1];
+    const below = step > 1 ? (r.ladder[step - 2]?.payout ?? 0) : 0;
+    r.stepPoolLeft = Math.max(0, Math.round((rung?.payout ?? 0) - below));
     r.stepAwarded = 0;
     if (!first) sound.step();
     this.cb.onSegmentStart?.(step, r.lethal);
@@ -1112,10 +1198,20 @@ export class Game {
     if (!r || !(r.stepPoolLeft > 0)) return;
     const alive = this.enemies.filter((e) => e.alive && e.seg === r.step).length;
     const remaining = alive + share + (this.cashObjPending() ? Game.CASH_OBJ_SHARE : 0);
-    const amt = Math.min(r.stepPoolLeft, r.stepPoolLeft * (share / remaining));
+    // minor units are whole numbers, so round each share and let the last
+    // event of the step sweep whatever is left — the popups then sum to the
+    // rung's payout exactly, with no drift from repeated division
+    const amt = Math.min(r.stepPoolLeft, Math.round(r.stepPoolLeft * (share / remaining)));
+    if (amt <= 0) return;
     r.stepPoolLeft -= amt;
     r.stepAwarded += amt;
-    this.effects.cashPop(pos, `+$${amt.toFixed(2)}`);
+    this.effects.cashPop(pos, `+${this.fmtAmount(amt)}`);
+  }
+
+  // Amounts are the platform's, in its currency — the game never prints a
+  // bare dollar figure of its own.
+  fmtAmount(minor) {
+    return this.cb.formatAmount?.(minor) ?? String(Math.round(minor));
   }
 
   // Sealed grey gates stand in this checkpoint's doorways from the moment
@@ -1516,22 +1612,20 @@ export class Game {
     }
   }
 
-  // cash out — only available while standing at a checkpoint's route gates
+  // Cash out — only at a checkpoint's gates, and only once the server says
+  // there is something to collect. The payout is whatever collect() returns.
   cashOut() {
-    if (!this.gatePhase || this.round.over) return 0;
+    if (!this.gatePhase || this.round.over || this.collecting) return 0;
     const r = this.round;
-    // below-stake rungs cannot be cashed — the UI disables the button too
-    if (r.curRung < 1) return 0;
-    r.over = true;
-    const payout = r.bet * r.curRung;
+    if (!(this.cb.canCollect?.() ?? false)) return 0;
     for (const g of this.gatePhase.gates) this.scene.remove(g);
     this.gatePhase = null;
     this.mode = 'extract';
     this.controls.disable();
     if (document.pointerLockElement) document.exitPointerLock?.();
     sound.cash();
-    this.cb.onRoundEnd?.({ result: 'cashout', payout, step: r.step, kills: r.kills });
-    return payout;
+    this.settleRound('cashout', { step: r.step, kills: r.kills });
+    return r.securedPayout;
   }
 
   // ------------------------------------------------------------- combat
@@ -2181,13 +2275,19 @@ export class Game {
     }
     if (o) this.cb.onObjectiveTick?.(detail, warn);
 
-    // pot presentation: the secured rung plus the bounties banked so far
-    // this step — every green popup is money you watch tick into the total,
-    // and the popups are engineered to sum to the step's deterministic gain
+    // pot presentation: the rung banked by the last safe step plus the
+    // bounties awarded so far on this one. Every green popup is money you
+    // watch tick in, and the popups spend exactly the engine's gap between
+    // rungs, so the total on screen is the server's payout, not a guess.
     void objFrac;
-    const targetPot = r.bet * r.curRung + (r.stepAwarded ?? 0);
+    const targetPot = r.securedPayout + (r.stepAwarded ?? 0);
     r.pot += (targetPot - r.pot) * Math.min(1, dt * 5);
-    this.cb.onPot?.(r.pot, r.rungTarget * r.bet);
+    this.cb.onPot?.(r.pot, r.ladder[r.step - 1]?.payout ?? r.securedPayout);
+    // Ragency independently checks the payout the game SHOWS against the
+    // one the server decided, so it is told the figure on the HUD — but
+    // only while the round is still live: once it is being settled the
+    // platform has closed it and further reports are strays.
+    if (!r.over && !this.collecting) this.cb.onShowWin?.(Math.round(r.pot), r.kills);
 
     // health regen outside the bust step
     if (!r.lethal && this.player.health < 100) {
@@ -2325,11 +2425,14 @@ export class Game {
 
   enterGatePhase() {
     const r = this.round;
-    r.curRung = r.rungTarget; // this rung is now secured
-    r.pot = r.bet * r.curRung;
+    // the rung the last safe step banked is what standing here collects
+    r.pot = r.securedPayout;
     r.stepAwarded = 0;
     r.stepPoolLeft = 0; // stragglers past the checkpoint pay nothing
     this.cb.onPot?.(r.pot, r.pot);
+    // the player has now seen this rung play out, so this is the moment to
+    // report what the game showed for it
+    this.cb.onStepSettled?.(Math.round(r.pot), r.kills);
     // wrap up segment furniture: secure the asset, clear the site beacon
     if (this.npc) {
       this.cb.onAssetSecured?.();
@@ -2351,19 +2454,21 @@ export class Game {
 
     const gates = [];
     const slots = [];
-    const nextStep = r.step + 1;
-    const fmtPay = (gain) => '$' + (r.bet * r.curRung * gain).toFixed(2);
+    // Every route climbs the SAME rung — the engine's ladder has one payout
+    // per step, so the approach a player picks is tactics, not odds. The
+    // gate shows the server's payout for the next rung and no invented
+    // percentage: this game never puts a probability on screen that the
+    // math engine did not give it.
+    const nextRung = r.ladder[r.step]?.payout ?? null;
+    const payLabel = nextRung === null ? '' : this.fmtAmount(nextRung);
 
-    const buildSlot = (opt) => {
-      const { p, gain } = optionStats(r.plan, nextStep, RISK_FACTORS[opt.risk] ?? 1);
-      return { t: opt.t, risk: opt.risk, p, gain, pct: Math.round(p * 100) };
-    };
+    const buildSlot = (opt) => ({ t: opt.t, risk: opt.risk, pay: nextRung });
 
     if (exits.length >= 2) {
       // one gate per doorway, filling the corridor entrance
       for (let i = 0; i < exits.length && i < options.length; i++) {
         const slot = buildSlot(options[i]);
-        const gate = makeGate(slot.t, { risk: slot.risk, pct: slot.pct, pay: fmtPay(slot.gain), width: 4.7 });
+        const gate = makeGate(slot.t, { risk: slot.risk, pay: payLabel, width: 4.7 });
         const cell = exits[i].cell;
         gate.position.set(cell.x * S, 0, cell.z * S);
         gate.rotation.y = Math.atan2(roomPos.x - gate.position.x, roomPos.z - gate.position.z);
@@ -2380,7 +2485,7 @@ export class Game {
       const mid = new THREE.Vector3(exit.cell.x * S, 0, exit.cell.z * S);
       for (let i = 0; i < 2; i++) {
         const slot = buildSlot(options[i]);
-        const gate = makeGate(slot.t, { risk: slot.risk, pct: slot.pct, pay: fmtPay(slot.gain), width: 2.6 });
+        const gate = makeGate(slot.t, { risk: slot.risk, pay: payLabel, width: 2.6 });
         gate.position.copy(mid).addScaledVector(lat, i === 0 ? -1.45 : 1.45);
         gate.rotation.y = Math.atan2(roomPos.x - mid.x, roomPos.z - mid.z);
         this.scene.add(gate);
@@ -2394,7 +2499,7 @@ export class Game {
     this.cb.onGatePhase?.({
       step: r.step,
       pot: r.pot,
-      canCash: r.curRung >= 1,
+      canCash: !!(this.cb.canCollect?.()),
       nextTitle: this.mission.objectives?.[r.step]?.title ?? null
     });
   }
@@ -2444,26 +2549,23 @@ export class Game {
     }
     const slot = gp.slots[idx] ?? gp.slots[0];
     const r = this.round;
-    // commit the option: draw this step's outcome at its true odds and set
-    // the rung it plays for — EV is identical across options
-    r.pendingBust = !this.rng.chance(slot.p);
-    r.rungTarget = r.curRung * slot.gain;
     this.gatePhase = null;
     sound.click();
     this.cb.onGateChoice?.(slot.t, slot);
-    this.beginSegment(r.step + 1);
+    // walking through a gate IS the decision to climb: ask the engine for
+    // the next rung and start the leg on whatever it answers
+    this.awaitSegment(r.step + 1);
   }
 
   finishRoundWin() {
     const r = this.round;
-    r.over = true;
-    r.curRung = r.rungTarget;
-    r.pot = r.bet * r.curRung;
+    r.pot = r.securedPayout;
     this.mode = 'extract';
     this.controls.disable();
     if (document.pointerLockElement) document.exitPointerLock?.();
     sound.cash();
-    this.cb.onRoundEnd?.({ result: 'extracted', payout: r.pot, step: this.map.segments, kills: r.kills });
+    this.cb.onStepSettled?.(Math.round(r.pot), r.kills);
+    this.settleRound('extracted', { step: this.map.segments, kills: r.kills });
   }
 
   updateDying(dt) {
@@ -2474,9 +2576,10 @@ export class Game {
     this.camera.rotation.x += dt * 0.25 * (1 - t);
     if (this.dyingT > 2.1 && !this.deathReported) {
       this.deathReported = true;
-      this.cb.onRoundEnd?.({
-        result: 'kia', payout: 0, step: this.round.step, kills: this.round.kills
-      });
+      // a crash pays nothing, but the round must still be collected or the
+      // platform refuses the next play
+      this.cb.onStepSettled?.(0, this.round.kills);
+      this.settleRound('kia', { step: this.round.step, kills: this.round.kills });
     }
   }
 

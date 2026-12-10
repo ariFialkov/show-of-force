@@ -1,7 +1,8 @@
 // DOM/HUD layer: lobby screen, HUD, decision overlay, result screen,
 // typewriter mission title.
 
-import { fmtMoney, fmtMult } from './rtp.js';
+// Amounts arrive already formatted in the session's currency — this layer
+// never formats money itself, because only the platform knows the currency.
 
 const $ = (id) => document.getElementById(id);
 
@@ -19,7 +20,7 @@ export const els = {
   lobbyEmblem: $('lobby-emblem'), lobbyTeam: $('lobby-team'), lobbyBranch: $('lobby-branch'),
   lobbyRoster: $('lobby-roster'), lobbyBalance: $('lobby-balance-amt'),
   lobbyRing: $('lobby-ring'), lobbyRotationS: $('lobby-rotation-s'),
-  betAmt: $('bet-amt'), betMinus: $('bet-minus'), betPlus: $('bet-plus'), betChips: $('bet-chips'),
+  betAmt: $('bet-amt'), betChips: $('bet-chips'),
   deploy: $('btn-deploy'), deploying: $('deploying'), deployingCount: $('deploying-count'),
   deployingTitle: $('deploying-title'),
   touchLayer: $('touch-layer'), joyL: $('joy-left'), joyR: $('joy-right'),
@@ -55,8 +56,8 @@ export function setStep(step) {
 }
 
 export function setPot(pot, next) {
-  els.pot.textContent = fmtMoney(pot);
-  els.next.textContent = fmtMoney(next);
+  els.pot.textContent = pot;
+  els.next.textContent = next;
 }
 
 export function setKills(k) { els.kills.textContent = k; }
@@ -128,18 +129,18 @@ export function typewriterTitle(text, done) {
 // Non-blocking checkpoint banner: cash out here, or walk a route gate.
 export function showCashBanner({ step, maxSteps, pot, canCash, nextMult, isTouch }, onCashOut) {
   els.cbStep.textContent = `${step}/${maxSteps}`;
-  els.cbAmt.textContent = fmtMoney(pot);
+  els.cbAmt.textContent = pot;
   if (canCash) {
     els.cbCashout.disabled = false;
-    els.cbCashout.textContent = isTouch ? `CASH OUT ${fmtMoney(pot)}` : `[C] CASH OUT ${fmtMoney(pot)}`;
+    els.cbCashout.textContent = isTouch ? `CASH OUT ${pot}` : `[C] CASH OUT ${pot}`;
     els.cbCashout.onclick = () => onCashOut();
   } else {
     els.cbCashout.disabled = true;
-    els.cbCashout.textContent = 'CASH OUT LOCKED — BELOW STAKE';
+    els.cbCashout.textContent = 'CASH OUT LOCKED';
     els.cbCashout.onclick = null;
   }
   els.cbHint.textContent = nextMult
-    ? `…or walk a route gate to push for ${fmtMult(nextMult)}`
+    ? `…or walk a route gate to push for ${nextMult}`
     : '…or walk through a route gate to push on';
   els.cashBanner.classList.remove('hidden');
 }
@@ -159,12 +160,12 @@ export function showResult({ result, payout, step, kills, bet, maxSteps }, onCon
     : result === 'cashout'
       ? `Exfil confirmed at checkpoint ${step}.`
       : 'Full mission complete. Maximum payout.';
-  els.resultPayout.textContent = kia ? `-${fmtMoney(bet)}` : `+${fmtMoney(payout)}`;
+  els.resultPayout.textContent = kia ? `-${bet}` : `+${payout}`;
   els.resultPayout.style.color = kia ? 'var(--danger)' : 'var(--gold)';
   els.resultStats.innerHTML =
     `<span>CHECKPOINTS <b>${kia ? step - 1 : step}/${maxSteps}</b></span>` +
     `<span>KILLS <b>${kills}</b></span>` +
-    `<span>BET <b>${fmtMoney(bet)}</b></span>`;
+    `<span>BET <b>${bet}</b></span>`;
   els.resultContinue.onclick = () => {
     els.result.classList.add('hidden');
     onContinue();
@@ -210,7 +211,69 @@ export function setLobbyCountdown(msLeft, totalMs) {
 }
 
 export function setBalance(v) {
-  els.lobbyBalance.textContent = fmtMoney(v);
+  els.lobbyBalance.textContent = v;
+}
+
+// ------------------------------------------------- stake and difficulty
+//
+// Both lists come from the platform session. Rendering them from data (and
+// never from a local constant) is what keeps the UI incapable of offering
+// a stake or a risk level the engine would refuse.
+
+export function renderStakeChips(amounts, selected, fmt, onPick) {
+  els.betChips.innerHTML = '';
+  for (const v of amounts) {
+    const b = document.createElement('button');
+    b.className = 'chip' + (v === selected ? ' on' : '');
+    b.textContent = fmt(v);
+    b.addEventListener('click', () => onPick(v));
+    els.betChips.appendChild(b);
+  }
+}
+
+export function renderDifficulties(list, selected, onPick) {
+  let row = document.getElementById('difficulty-row');
+  if (!row) {
+    row = document.createElement('div');
+    row.id = 'difficulty-row';
+    row.className = 'difficulty-row';
+    els.betChips.parentElement.insertBefore(row, els.betChips);
+  }
+  row.innerHTML = '';
+  for (const d of list) {
+    const b = document.createElement('button');
+    b.className = 'diff-chip' + (d === selected ? ' on' : '');
+    b.dataset.risk = d;
+    b.textContent = d.toUpperCase();
+    b.addEventListener('click', () => onPick(d));
+    row.appendChild(b);
+  }
+}
+
+// A dead end the player cannot play past: the session is over or the
+// platform refused us. Never silently retried — the player is told.
+export function showFatal(message, onLobby) {
+  let box = document.getElementById('fatal');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'fatal';
+    box.className = 'fatal-screen';
+    document.body.appendChild(box);
+  }
+  box.innerHTML = '';
+  const h = document.createElement('h2');
+  h.textContent = 'SESSION ENDED';
+  const p = document.createElement('p');
+  p.textContent = message;
+  box.append(h, p);
+  const btn = document.createElement('button');
+  btn.className = 'fatal-btn';
+  btn.textContent = onLobby ? 'BACK TO LOBBY' : 'RELOAD';
+  btn.onclick = () => (onLobby ? onLobby() : window.location.reload());
+  box.appendChild(btn);
+  box.classList.remove('hidden');
+  els.lobby.classList.add('hidden');
+  els.deploying.classList.add('hidden');
 }
 
 export function showLobby(v) {
